@@ -6,7 +6,7 @@ export default defineConfig({
     globals: true,
     fileParallelism: false,
     include: ["src/**/*.test.ts", "src/**/*.unit.test.ts", "src/**/*.feature.test.ts"],
-    setupFiles: ["tests/setup/test-db.ts"],
+    setupFiles: ["tests/setup/test-env.ts", "tests/setup/test-db.ts"],
     passWithNoTests: true,
     coverage: {
       provider: "v8",

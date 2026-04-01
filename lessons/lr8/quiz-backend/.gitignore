@@ -31,3 +31,4 @@ dev.db
 migration_lock.toml
 
 **/coverage
+scripts/release-state.json

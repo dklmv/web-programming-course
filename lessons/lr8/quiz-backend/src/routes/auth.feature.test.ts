@@ -5,6 +5,19 @@ import { prisma } from "../db/client.js";
 import { createTestApp } from "../../tests/setup/test-app.js";
 import { resetTestDb } from "../../tests/setup/test-db.js";
 
+type AuthMeClient = {
+  api: {
+    auth: {
+      me: {
+        $get: (
+          args: Record<string, never>,
+          options: { headers: { Authorization: string } },
+        ) => Promise<Response>;
+      };
+    };
+  };
+};
+
 describe("auth routes feature", () => {
   beforeAll(() => {
     process.env.JWT_SECRET = "test-secret";
@@ -74,7 +87,7 @@ describe("auth routes feature", () => {
       "test-secret",
     );
 
-    const client = testClient(createTestApp()) as any;
+    const client = testClient(createTestApp()) as AuthMeClient;
     const res = await client.api.auth.me.$get(
       {},
       {
