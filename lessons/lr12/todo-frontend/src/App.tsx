@@ -1,21 +1,10 @@
-import { FormEvent, useCallback, useEffect, useState } from 'react';
+import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
+import { createTodo, deleteTodo, fetchTodos, updateTodo, type Todo } from './api/client';
+import { useNetworkStatus } from './pwa/network-status';
+import { pushQueue, readQueue, writeQueue, type QueueAction } from './pwa/queue';
+import { syncQueue } from './pwa/sync';
 
-type ServerTodo = {
-  id: number;
-  title: string;
-  done: boolean;
-  createdAt: string;
-  updatedAt: string;
-};
-
-// TODO(PWA): расширьте типы под офлайн-очередь операций.
-type QueueAction = {
-  id: string;
-  type: 'create' | 'toggle' | 'delete';
-  ts: number;
-};
-
-const API_BASE_URL = import.meta.env.VITE_API_URL ?? 'http://localhost:3001';
+type SyncStatus = 'idle' | 'syncing' | 'error';
 
 function toLocalText(value: string) {
   const normalized = value.includes(' ') ? value.replace(' ', 'T') : value;
@@ -26,108 +15,136 @@ function toLocalText(value: string) {
   return date.toLocaleString('ru-RU');
 }
 
-async function parseJson<T>(response: Response): Promise<T> {
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status}`);
+function syncStatusText(status: SyncStatus): string {
+  if (status === 'syncing') {
+    return 'syncing';
   }
 
-  return response.json() as Promise<T>;
-}
-
-async function apiFetchTodos(): Promise<ServerTodo[]> {
-  const response = await fetch(`${API_BASE_URL}/api/todos`);
-  const data = await parseJson<{ items: ServerTodo[] }>(response);
-  return data.items;
-}
-
-async function apiCreate(title: string): Promise<ServerTodo> {
-  const response = await fetch(`${API_BASE_URL}/api/todos`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ title }),
-  });
-
-  return parseJson<ServerTodo>(response);
-}
-
-async function apiToggle(todoId: number, done: boolean): Promise<ServerTodo> {
-  const response = await fetch(`${API_BASE_URL}/api/todos/${todoId}`, {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ done }),
-  });
-
-  return parseJson<ServerTodo>(response);
-}
-
-async function apiDelete(todoId: number): Promise<void> {
-  const response = await fetch(`${API_BASE_URL}/api/todos/${todoId}`, {
-    method: 'DELETE',
-  });
-
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status}`);
+  if (status === 'error') {
+    return 'error';
   }
-}
 
-function registerServiceWorkerStarter() {
-  // TODO(PWA-1): зарегистрируйте Service Worker.
+  return 'idle';
 }
 
 export default function App() {
-  const [todos, setTodos] = useState<ServerTodo[]>([]);
+  const [todos, setTodos] = useState<Todo[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [message, setMessage] = useState<string>('');
   const [inputValue, setInputValue] = useState<string>('');
-  const [isOnline, setIsOnline] = useState<boolean>(navigator.onLine);
-  const [queueActions] = useState<QueueAction[]>([]);
+  const [queueActions, setQueueActions] = useState<QueueAction[]>(() => readQueue());
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>('idle');
+  const isOnline = useNetworkStatus();
+  const previousOnlineRef = useRef<boolean>(isOnline);
 
   const refreshFromServer = useCallback(async () => {
-    const serverTodos = await apiFetchTodos();
-    setTodos(serverTodos);
+    const nextTodos = await fetchTodos();
+    setTodos(nextTodos);
   }, []);
+
+  const reloadQueue = useCallback(() => {
+    setQueueActions(readQueue());
+  }, []);
+
+  const runSync = useCallback(async () => {
+    if (!isOnline) {
+      setMessage('Нет сети. Синхронизация недоступна.');
+      return;
+    }
+
+    if (readQueue().length === 0) {
+      reloadQueue();
+      setSyncStatus('idle');
+      setMessage('Очередь пуста.');
+      return;
+    }
+
+    setSyncStatus('syncing');
+    setMessage('Синхронизация очереди...');
+
+    try {
+      const rest = await syncQueue();
+      writeQueue(rest);
+      reloadQueue();
+      await refreshFromServer();
+
+      if (rest.length === 0) {
+        setSyncStatus('idle');
+        setMessage('Очередь синхронизирована.');
+      } else {
+        setSyncStatus('error');
+        setMessage('Часть действий осталась в очереди.');
+      }
+    } catch {
+      setSyncStatus('error');
+      setMessage('Синхронизация завершилась ошибкой.');
+    }
+  }, [isOnline, refreshFromServer, reloadQueue]);
 
   const onCreate = useCallback(
     async (title: string) => {
       const trimmed = title.trim();
       if (!trimmed) return;
 
-      try {
-        await apiCreate(trimmed);
-        await refreshFromServer();
-        setMessage('Задача добавлена.');
-      } catch {
-        // TODO(PWA-3): если сеть недоступна, положить create-действие в офлайн-очередь.
-        setMessage('Не удалось добавить задачу. Реализуйте офлайн-очередь для этого сценария.');
+      if (navigator.onLine) {
+        try {
+          await createTodo(trimmed);
+          await refreshFromServer();
+          setMessage('Задача добавлена.');
+          return;
+        } catch {
+          setQueueActions(pushQueue({ type: 'create', payload: { title: trimmed } }));
+          setMessage('Сеть недоступна. Действие добавлено в очередь.');
+          return;
+        }
       }
+
+      setQueueActions(pushQueue({ type: 'create', payload: { title: trimmed } }));
+      setMessage('Нет сети. Действие добавлено в очередь.');
     },
     [refreshFromServer]
   );
 
   const onToggle = useCallback(
-    async (todo: ServerTodo) => {
-      try {
-        await apiToggle(todo.id, !todo.done);
-        await refreshFromServer();
-        setMessage('Статус обновлен.');
-      } catch {
-        // TODO(PWA-3): при ошибке сети не терять toggle-действие, а складывать в очередь.
-        setMessage('Не удалось обновить статус. Добавьте fallback в офлайн-очередь.');
+    async (todo: Todo) => {
+      const nextDone = !todo.done;
+
+      if (navigator.onLine) {
+        try {
+          await updateTodo(todo.id, { done: nextDone });
+          await refreshFromServer();
+          setMessage('Статус обновлен.');
+          return;
+        } catch {
+          setQueueActions(pushQueue({ type: 'update', payload: { id: todo.id, done: nextDone } }));
+          setMessage('Сеть недоступна. Действие добавлено в очередь.');
+          return;
+        }
       }
+
+      setQueueActions(pushQueue({ type: 'update', payload: { id: todo.id, done: nextDone } }));
+      setMessage('Нет сети. Действие добавлено в очередь.');
     },
     [refreshFromServer]
   );
 
   const onDelete = useCallback(
-    async (todo: ServerTodo) => {
-      try {
-        await apiDelete(todo.id);
-        await refreshFromServer();
-        setMessage('Задача удалена.');
-      } catch {
-        // TODO(PWA-3): при ошибке сети не терять delete-действие, а складывать в очередь.
-        setMessage('Не удалось удалить задачу. Добавьте fallback в офлайн-очередь.');
+    async (todo: Todo) => {
+      if (navigator.onLine) {
+        try {
+          await deleteTodo(todo.id);
+          await refreshFromServer();
+          setMessage('Задача удалена.');
+          return;
+        } catch {
+          setQueueActions(pushQueue({ type: 'delete', payload: { id: todo.id } }));
+          setMessage('Сеть недоступна. Действие добавлено в очередь.');
+          return;
+        }
       }
+
+      setQueueActions(pushQueue({ type: 'delete', payload: { id: todo.id } }));
+      setMessage('Нет сети. Действие добавлено в очередь.');
     },
     [refreshFromServer]
   );
@@ -143,13 +160,12 @@ export default function App() {
   );
 
   useEffect(() => {
-    registerServiceWorkerStarter();
-
     let cancelled = false;
 
     const bootstrap = async () => {
       try {
         await refreshFromServer();
+        reloadQueue();
       } catch {
         if (!cancelled) {
           setMessage('Не удалось загрузить данные. Проверьте, что backend запущен.');
@@ -166,27 +182,38 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [refreshFromServer]);
+  }, [refreshFromServer, reloadQueue]);
 
   useEffect(() => {
-    // TODO(PWA-2): добавьте обработчики online/offline.
-    // window.addEventListener('online', ...)
-    // window.addEventListener('offline', ...)
-    // и обновляйте isOnline + message.
+    const wasOnline = previousOnlineRef.current;
+    if (wasOnline === isOnline) {
+      return;
+    }
 
-    setIsOnline(navigator.onLine);
-  }, []);
+    previousOnlineRef.current = isOnline;
+
+    if (!isOnline) {
+      setMessage('Нет сети. Действия будут сохраняться в локальную очередь.');
+      return;
+    }
+
+    if (readQueue().length > 0) {
+      setMessage('Сеть восстановлена. Запускаем синхронизацию.');
+      void runSync();
+      return;
+    }
+
+    setMessage('Сеть восстановлена.');
+  }, [isOnline, runSync]);
 
   return (
     <main className="app">
       <header className="header">
-        <h1>Todo-сы</h1>
+        <h1>Offline App</h1>
         <span className={`badge ${isOnline ? 'online' : 'offline'}`}>{isOnline ? 'online' : 'offline'}</span>
       </header>
 
-      <p className="muted">
-        Есть: online CRUD. Реализовать: PWA, offline-очередь и синхронизацию после reconnect.
-      </p>
+      <p className="muted">Есть: online CRUD. Реализовано: PWA, offline-очередь и синхронизация после reconnect.</p>
 
       <form className="toolbar" onSubmit={onSubmit}>
         <input
@@ -198,20 +225,18 @@ export default function App() {
           onChange={(event) => setInputValue(event.target.value)}
         />
         <button type="submit">Добавить</button>
-        <button type="button" disabled>
-          Синхронизация (TODO)
+        <button type="button" onClick={() => void runSync()} disabled={!isOnline || queueActions.length === 0 || syncStatus === 'syncing'}>
+          {syncStatus === 'syncing' ? 'Синхронизация...' : 'Синхронизировать'}
         </button>
       </form>
 
       <section className="meta">
         <span className="badge">Офлайн-очередь: {queueActions.length}</span>
-        <span className="badge">sync: TODO</span>
+        <span className={`badge ${syncStatus}`}>sync: {syncStatusText(syncStatus)}</span>
       </section>
 
       <section className="todo-note">
-        <p>
-          TODO(PWA-4): реализуйте очередь операций и автоматическую отправку после события <code>online</code>.
-        </p>
+        <p>Офлайн-действия сохраняются в localStorage и отправляются на backend после события online.</p>
       </section>
 
       {message ? <div className="message">{message}</div> : null}
